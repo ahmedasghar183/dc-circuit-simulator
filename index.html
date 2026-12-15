@@ -436,6 +436,40 @@
       ];
     }
 
+    // Automatically splits/removes any straight wire segment bridging directly across a 2-pin component's pins
+    function splitWiresUnderComponent(comp) {
+      if (!comp || comp.type === 'GND') return;
+      const pins = getComponentPins(comp);
+      const p0 = pins[0], p1 = pins[1];
+      const newWires = [];
+
+      for (const w of state.wires) {
+        // Check if wire is horizontal and matches horizontal component
+        if (p0.gy === p1.gy && w.y1 === w.y2 && w.y1 === p0.gy) {
+          const minWx = Math.min(w.x1, w.x2), maxWx = Math.max(w.x1, w.x2);
+          const minPx = Math.min(p0.gx, p1.gx), maxPx = Math.max(p0.gx, p1.gx);
+          // If the wire spans across or overlaps inside the component body [minPx, maxPx]
+          if (minWx <= minPx && maxWx >= maxPx) {
+            if (minWx < minPx) newWires.push({ id: state.nextId++, x1: minWx, y1: w.y1, x2: minPx, y2: w.y1 });
+            if (maxWx > maxPx) newWires.push({ id: state.nextId++, x1: maxPx, y1: w.y1, x2: maxWx, y2: w.y1 });
+            continue;
+          }
+        }
+        // Check if wire is vertical and matches vertical component
+        if (p0.gx === p1.gx && w.x1 === w.x2 && w.x1 === p0.gx) {
+          const minWy = Math.min(w.y1, w.y2), maxWy = Math.max(w.y1, w.y2);
+          const minPy = Math.min(p0.gy, p1.gy), maxPy = Math.max(p0.gy, p1.gy);
+          if (minWy <= minPy && maxWy >= maxPy) {
+            if (minWy < minPy) newWires.push({ id: state.nextId++, x1: w.x1, y1: minWy, x2: w.x1, y2: minPy });
+            if (maxWy > maxPy) newWires.push({ id: state.nextId++, x1: w.x1, y1: maxPy, x2: w.x1, y2: maxWy });
+            continue;
+          }
+        }
+        newWires.push(w);
+      }
+      state.wires = newWires;
+    }
+
     function formatValue(val, type) {
       if (val === undefined || val === null || isNaN(val)) return '--';
       const abs = Math.abs(val);
@@ -506,10 +540,6 @@
 
     /*************************************************************************
      * 3. MODIFIED NODAL ANALYSIS (MNA) SOLVER
-     *    - Merges zero-resistance wires via Union-Find
-     *    - Solves G*V = I augmented with voltage sources, closed switches, ammeters
-     *    - Detects Missing Ground, Shorted Sources, and Floating Nodes
-     *    - Computes exact wire segment currents via per-net KCL distribution
      *************************************************************************/
     function solveCircuit() {
       const comps = state.components;
@@ -573,7 +603,6 @@
       rootToNet.set(refRoot, 0);
       let numNodes = 0;
 
-      // Only assign net IDs to roots that touch at least one active component pin
       const activeRoots = new Set();
       for (const c of comps) {
         for (const p of getComponentPins(c)) {
@@ -587,7 +616,6 @@
         }
       }
 
-      // Helper to get net ID of a grid point
       const pointToNet = new Map();
       for (const k of parent.keys()) {
         const r = find(k);
@@ -603,7 +631,6 @@
         const n0 = rootToNet.get(find(ptKey(pins[0].gx, pins[0].gy)));
         const n1 = rootToNet.get(find(ptKey(pins[1].gx, pins[1].gy)));
 
-        // Open switch and Voltmeter do not conduct
         const conducts = (c.type === 'R' || c.type === 'V' || c.type === 'I' || c.type === 'A' || (c.type === 'SW' && c.closed));
         if (conducts) {
           adj[n0].push(n1);
@@ -623,7 +650,6 @@
         }
       }
 
-      // Check if any conducting component has a pin on an unvisited (floating) net
       for (const c of activeNonGndComps) {
         if (c.type === 'VM' || (c.type === 'SW' && !c.closed)) continue;
         const pins = getComponentPins(c);
@@ -640,7 +666,6 @@
 
       // 5. Build MNA Matrix: [ G  B ] [ V ] = [ I ]
       //                      [ C  D ] [ J ]   [ E ]
-      // Voltage-branch elements: V (DC Voltage Source), A (Ammeter = 0V), SW (closed = 0V)
       const vBranches = [];
       for (const c of activeNonGndComps) {
         if (c.type === 'V' || c.type === 'A' || (c.type === 'SW' && c.closed)) {
@@ -658,7 +683,6 @@
         }
       }
 
-      // Only solve for visited non-ground nodes
       const activeNodeList = [];
       const netToMatIdx = new Map();
       for (let net = 1; net <= numNodes; net++) {
@@ -672,7 +696,6 @@
       const M = vBranches.length;
       const size = N + M;
 
-      // Special case: only ground or no active nodes
       if (size === 0) {
         return {
           ok: true,
@@ -688,7 +711,6 @@
       const A = Array.from({ length: size }, () => new Float64Array(size));
       const z = new Float64Array(size);
 
-      // Stamp Resistors and Current Sources
       for (const c of activeNonGndComps) {
         const pins = getComponentPins(c);
         const n0 = rootToNet.get(find(ptKey(pins[0].gx, pins[0].gy)));
@@ -706,22 +728,16 @@
             A[i1][i0] -= G;
           }
         } else if (c.type === 'I') {
-          // Current source injects +I into pin 0 and draws -I from pin 1
           if (i0 >= 0) z[i0] += c.value;
           if (i1 >= 0) z[i1] -= c.value;
         }
       }
 
-      // Stamp Voltage Sources, Closed Switches, Ammeters
       for (let k = 0; k < M; k++) {
         const vb = vBranches[k];
         const row = N + k;
         const i0 = netToMatIdx.has(vb.n0) ? netToMatIdx.get(vb.n0) : -1;
         const i1 = netToMatIdx.has(vb.n1) ? netToMatIdx.get(vb.n1) : -1;
-        // Convention: J_k is current leaving pin0 (entering source at pin1, leaving at pin0)
-        // KCL: +J_k at pin0? Wait: let's define J_k as current flowing FROM pin0 TO pin1 inside the element.
-        // Then at pin0, current leaving node is +J_k => A[i0][row] += 1; at pin1 => A[i1][row] -= 1.
-        // Voltage constraint: V(pin0) - V(pin1) = E => A[row][i0] = 1, A[row][i1] = -1, z[row] = E.
         if (i0 >= 0) {
           A[i0][row] += 1;
           A[row][i0] += 1;
@@ -752,11 +768,8 @@
       }
 
       // 8. Extract Component Currents, Voltage Drops, and Power
-      // Convention for compResults:
-      //   current > 0 means conventional current flows from pin 0 -> pin 1 through the component.
-      //   voltageDrop = V(pin0) - V(pin1)
       const compResults = new Map();
-      const pinInjections = new Map(); // ptKey -> net current injected INTO the wire network at that grid point
+      const pinInjections = new Map();
 
       function addInjection(gx, gy, amps) {
         const k = ptKey(gx, gy);
@@ -766,7 +779,6 @@
       let totalPowerSupplied = 0;
       let totalPowerDissipated = 0;
 
-      // Map vBranches by comp id
       const vBranchIdx = new Map();
       vBranches.forEach((vb, idx) => vBranchIdx.set(vb.comp.id, idx));
 
@@ -777,7 +789,7 @@
         const v0 = nodeVoltages.has(n0) ? nodeVoltages.get(n0) : 0;
         const v1 = nodeVoltages.has(n1) ? nodeVoltages.get(n1) : 0;
         const vDrop = v0 - v1;
-        let current = 0; // pin0 -> pin1
+        let current = 0;
 
         if (c.type === 'R') {
           current = vDrop / Math.max(c.value, 1e-9);
@@ -785,14 +797,12 @@
           totalPowerDissipated += Math.max(0, p);
           compResults.set(c.id, { vDrop, current, power: p, n0, n1 });
         } else if (c.type === 'I') {
-          // Current source pushes +c.value into pin 0, so pin0->pin1 is -c.value
           current = -c.value;
-          const p = vDrop * current; // negative means supplying power
+          const p = vDrop * current;
           if (p < 0) totalPowerSupplied += -p;
           else totalPowerDissipated += p;
           compResults.set(c.id, { vDrop, current, power: p, n0, n1 });
         } else if (vBranchIdx.has(c.id)) {
-          // J_k was defined as current leaving node n0 into pin0 -> pin1
           current = x[N + vBranchIdx.get(c.id)];
           if (Math.abs(current) < 1e-12) current = 0;
           const p = vDrop * current;
@@ -800,18 +810,14 @@
           else totalPowerDissipated += p;
           compResults.set(c.id, { vDrop, current, power: p, n0, n1 });
         } else {
-          // Open switch or Voltmeter
           compResults.set(c.id, { vDrop, current: 0, power: 0, n0, n1 });
         }
 
-        // If current flows pin0 -> pin1 inside component, then component draws `current` from pin0 (-current into wire)
-        // and injects `+current` into pin1 (+current into wire).
         addInjection(pins[0].gx, pins[0].gy, -current);
         addInjection(pins[1].gx, pins[1].gy, +current);
       }
 
       // 9. Compute exact per-wire-segment currents for smooth 2D & 3D animation
-      //    For each electrical net, model every wire segment as a 1-ohm resistor and solve KCL!
       const wireCurrents = computeWireSegmentCurrents(wires, pointToNet, pinInjections);
 
       return {
@@ -835,7 +841,6 @@
       });
 
       for (let col = 0; col < n; col++) {
-        // Partial pivoting
         let maxRow = col;
         let maxVal = Math.abs(M[col][col]);
         for (let r = col + 1; r < n; r++) {
@@ -845,7 +850,7 @@
             maxRow = r;
           }
         }
-        if (maxVal < 1e-12) return null; // Singular matrix
+        if (maxVal < 1e-12) return null;
 
         if (maxRow !== col) {
           const tmp = M[col];
@@ -876,7 +881,6 @@
 
     function computeWireSegmentCurrents(wires, pointToNet, pinInjections) {
       const wireCurrents = new Map();
-      // Group wires by net
       const wiresByNet = new Map();
       for (const w of wires) {
         const net = pointToNet.get(ptKey(w.x1, w.y1));
@@ -886,7 +890,6 @@
       }
 
       for (const [net, netWires] of wiresByNet.entries()) {
-        // Collect unique grid points in this net's wire graph
         const pts = [];
         const ptIdx = new Map();
         for (const w of netWires) {
@@ -898,7 +901,6 @@
         const P = pts.length;
         if (P <= 1) continue;
 
-        // Solve nodal equations with pt 0 as local reference (potential = 0)
         const nUnknown = P - 1;
         const G = Array.from({ length: nUnknown }, () => new Float64Array(nUnknown));
         const I = new Float64Array(nUnknown);
@@ -923,7 +925,6 @@
           const idx2 = ptIdx.get(ptKey(w.x2, w.y2));
           const p1 = idx1 === 0 ? 0 : phi[idx1 - 1];
           const p2 = idx2 === 0 ? 0 : phi[idx2 - 1];
-          // Current from (x1,y1) -> (x2,y2)
           const curr = p1 - p2;
           wireCurrents.set(w.id, Math.abs(curr) < 1e-10 ? 0 : curr);
         }
@@ -1185,7 +1186,6 @@
       const w = pane.clientWidth || 600;
       const h = pane.clientHeight || 500;
       cam2D.zoom = 1.0;
-      // Center around grid (10, 7)
       cam2D.offsetX = w / 2 - 10.5 * GRID_SIZE;
       cam2D.offsetY = h / 2 - 7 * GRID_SIZE;
     }
@@ -1346,7 +1346,6 @@
       const len = Math.hypot(dx, dy);
       if (len < 1) return;
       const flowSign = (curr >= 0 ? 1 : -1) * (state.conventionalFlow ? 1 : -1);
-      // Smoothly clamp speed so 1 mA and 1 A are both clearly visible
       const speed = (0.4 + Math.min(2.5, Math.log10(1 + Math.abs(curr) * 1000) * 0.9)) * state.animSpeed;
       const spacing = 22;
       const offset = ((state.animTime * speed * 35 * flowSign) % spacing + spacing) % spacing;
@@ -1407,7 +1406,6 @@
       ctx2D.lineJoin = 'round';
 
       if (c.type === 'R') {
-        // Leads + Zigzag resistor
         ctx2D.beginPath();
         ctx2D.moveTo(-GRID_SIZE, 0);
         ctx2D.lineTo(-18, 0);
@@ -1422,7 +1420,6 @@
         ctx2D.strokeStyle = isSel ? '#22d3ee' : '#34d399';
         ctx2D.stroke();
       } else if (c.type === 'V') {
-        // DC Voltage Source: Pin 0 (-GRID_SIZE) is +, Pin 1 (+GRID_SIZE) is -
         ctx2D.beginPath();
         ctx2D.moveTo(-GRID_SIZE, 0); ctx2D.lineTo(-14, 0);
         ctx2D.moveTo(14, 0); ctx2D.lineTo(GRID_SIZE, 0);
@@ -1435,7 +1432,6 @@
         ctx2D.fill();
         ctx2D.stroke();
 
-        // + and - signs
         ctx2D.fillStyle = '#fb7185';
         ctx2D.font = 'bold 12px monospace';
         ctx2D.textAlign = 'center';
@@ -1444,7 +1440,6 @@
         ctx2D.fillStyle = '#94a3b8';
         ctx2D.fillText('−', 6, 0.5);
       } else if (c.type === 'I') {
-        // DC Current Source: Arrow points toward pin 0 (-GRID_SIZE)
         ctx2D.beginPath();
         ctx2D.moveTo(-GRID_SIZE, 0); ctx2D.lineTo(-14, 0);
         ctx2D.moveTo(14, 0); ctx2D.lineTo(GRID_SIZE, 0);
@@ -1457,13 +1452,11 @@
         ctx2D.fill();
         ctx2D.stroke();
 
-        // Arrow pointing left (toward pin 0)
         ctx2D.beginPath();
         ctx2D.moveTo(7, 0); ctx2D.lineTo(-7, 0);
         ctx2D.moveTo(-3, -4); ctx2D.lineTo(-7, 0); ctx2D.lineTo(-3, 4);
         ctx2D.stroke();
       } else if (c.type === 'SW') {
-        // Switch
         ctx2D.beginPath();
         ctx2D.moveTo(-GRID_SIZE, 0); ctx2D.lineTo(-12, 0);
         ctx2D.moveTo(12, 0); ctx2D.lineTo(GRID_SIZE, 0);
@@ -1574,7 +1567,6 @@
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
 
-      // Middle click or Shift+Left click -> Pan
       if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
         interact2D.panning = true;
         interact2D.panStartX = sx;
@@ -1622,15 +1614,14 @@
           label: `${state.tool}${count}`
         };
         state.components.push(newComp);
+        splitWiresUnderComponent(newComp);
         state.selectedId = newComp.id;
         onCircuitChanged(true);
         return;
       }
 
-      // Select / Move / Live Switch Flip
       const comp = findComponentAt(gx, gy);
       if (comp) {
-        // Flip switch live if running!
         if (comp.type === 'SW' && state.isRunning) {
           comp.closed = !comp.closed;
           state.selectedId = comp.id;
@@ -1685,15 +1676,18 @@
       }
       if (interact2D.draggingComp) {
         const moved = interact2D.hasMovedComp;
+        const droppedComp = interact2D.draggingComp;
         interact2D.draggingComp = null;
-        if (moved) onCircuitChanged(true);
+        if (moved) {
+          splitWiresUnderComponent(droppedComp);
+          onCircuitChanged(true);
+        }
       }
       if (interact2D.wireStart) {
         const s = interact2D.wireStart;
         const ex = interact2D.mouseGx, ey = interact2D.mouseGy;
         interact2D.wireStart = null;
         if (s.gx !== ex || s.gy !== ey) {
-          // Orthogonal routing if diagonal
           if (s.gx !== ex && s.gy !== ey) {
             state.wires.push({ id: state.nextId++, x1: s.gx, y1: s.gy, x2: ex, y2: s.gy });
             state.wires.push({ id: state.nextId++, x1: ex, y1: s.gy, x2: ex, y2: ey });
@@ -1715,12 +1709,11 @@
      * 7. 3D ANIMATED CIRCUIT VISUALIZER (THREE.JS)
      *************************************************************************/
     let scene3D, camera3D, renderer3D, circuitGroup3D, particlesGroup3D;
-    let switchLevers3D = []; // { comp, pivot, targetAngle }
-    let currentParticles3D = []; // { mesh, p1, p2, curr, offset }
+    let switchLevers3D = [];
+    let currentParticles3D = [];
     let raycaster3D, mouse3D;
     let autoOrbit3D = false;
 
-    // Custom Orbit Camera State
     const orbit3D = {
       theta: Math.PI * 0.22,
       phi: Math.PI * 0.30,
@@ -1755,7 +1748,6 @@
       container.innerHTML = '';
       container.appendChild(renderer3D.domElement);
 
-      // Studio Lighting
       const amb = new THREE.AmbientLight(0x94a3b8, 0.7);
       scene3D.add(amb);
 
@@ -1770,7 +1762,6 @@
       rimLight.position.set(-10, 8, -10);
       scene3D.add(rimLight);
 
-      // Sleek Dark Laboratory PCB / Breadboard
       const boardGeo = new THREE.BoxGeometry(22, 0.4, 16);
       const boardMat = new THREE.MeshStandardMaterial({
         color: 0x0f172a, roughness: 0.45, metalness: 0.2
@@ -1780,12 +1771,10 @@
       board.receiveShadow = true;
       scene3D.add(board);
 
-      // PCB Grid Helper
       const gridHelper = new THREE.GridHelper(22, 22, 0x1e3a5f, 0x1e293b);
       gridHelper.position.y = 0.005;
       scene3D.add(gridHelper);
 
-      // Brass Mounting Standoffs at 4 corners
       const standoffGeo = new THREE.CylinderGeometry(0.25, 0.25, 0.8, 16);
       const standoffMat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.8, roughness: 0.3 });
       [[-10.2, -7.2], [10.2, -7.2], [-10.2, 7.2], [10.2, 7.2]].forEach(([sx, sz]) => {
@@ -1807,7 +1796,6 @@
     }
 
     function gridTo3D(gx, gy) {
-      // Center grid (10.5, 7) -> (0, 0) in 3D world
       return new THREE.Vector3((gx - 10.5) * 1.0, 0.08, (gy - 7.0) * 1.0);
     }
 
@@ -1853,7 +1841,6 @@
       });
 
       window.addEventListener('mouseup', (e) => {
-        // Click detection for flipping 3D switches via Raycasting
         if (orbit3D.isDragging && Math.hypot(e.clientX - orbit3D.downX, e.clientY - orbit3D.downY) < 5) {
           const rect = dom.getBoundingClientRect();
           if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
@@ -1901,7 +1888,6 @@
     function rebuild3DScene() {
       if (!scene3D || !circuitGroup3D) return;
 
-      // Clear previous meshes
       while (circuitGroup3D.children.length > 0) circuitGroup3D.remove(circuitGroup3D.children[0]);
       while (particlesGroup3D.children.length > 0) particlesGroup3D.remove(particlesGroup3D.children[0]);
       switchLevers3D = [];
@@ -1911,7 +1897,6 @@
       const copperMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.65, roughness: 0.25 });
       const solderMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.9, roughness: 0.2 });
 
-      // 1. Build 3D Wires + Solder Joints
       const jointSet = new Set();
       for (const w of state.wires) {
         const p1 = gridTo3D(w.x1, w.y1);
@@ -1929,7 +1914,6 @@
         jointSet.add(ptKey(w.x1, w.y1));
         jointSet.add(ptKey(w.x2, w.y2));
 
-        // Add 3D current particles along wire
         if (sol && sol.wireCurrents.has(w.id)) {
           const curr = sol.wireCurrents.get(w.id);
           if (Math.abs(curr) > 1e-6) {
@@ -1946,13 +1930,11 @@
         circuitGroup3D.add(s);
       }
 
-      // 2. Build 3D Components
       for (const c of state.components) {
         const group = new THREE.Group();
         group.userData.compId = c.id;
         const pos = gridTo3D(c.gx, c.gy);
         group.position.set(pos.x, 0, pos.z);
-        // Match 2D rotation: rot*90deg CW in 2D (x right, y down) => -rot*PI/2 around Y in 3D (x right, z down)
         group.rotation.y = -c.rot * (Math.PI / 2);
 
         const res = sol ? sol.compResults.get(c.id) : null;
@@ -1977,7 +1959,6 @@
 
     function build3DResistor(group, c, res) {
       const leadMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.85, roughness: 0.25 });
-      // Bent axial leads
       const vLeadGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.45, 8);
       [-1, 1].forEach(side => {
         const vl = new THREE.Mesh(vLeadGeo, leadMat);
@@ -1989,7 +1970,6 @@
       hLead.position.y = 0.45;
       group.add(hLead);
 
-      // Ceramic body with subtle thermal emissive glow proportional to power
       const power = res ? Math.abs(res.power) : 0;
       const heat = Math.min(0.85, power * 4.0);
       const bodyMat = new THREE.MeshStandardMaterial({
@@ -2004,7 +1984,6 @@
       body.castShadow = true;
       group.add(body);
 
-      // Accurate 4-band EIA color stripes
       const bands = getResistorColorBands(c.value);
       const bandPositions = [-0.34, -0.14, 0.06, 0.32];
       bands.forEach((col, i) => {
@@ -2019,7 +1998,6 @@
     }
 
     function build3DVoltageSource(group, c) {
-      // Bench DC power module
       const box = new THREE.Mesh(
         new THREE.BoxGeometry(1.5, 0.85, 0.9),
         new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.3 })
@@ -2028,7 +2006,6 @@
       box.castShadow = true;
       group.add(box);
 
-      // Red (+) binding post at pin 0 (-1), Black (-) binding post at pin 1 (+1)
       const postGeo = new THREE.CylinderGeometry(0.14, 0.14, 0.25, 16);
       const redPost = new THREE.Mesh(postGeo, new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0x7f1d1d, emissiveIntensity: 0.4 }));
       redPost.position.set(-0.55, 0.95, 0);
@@ -2038,7 +2015,6 @@
       blkPost.position.set(0.55, 0.95, 0);
       group.add(blkPost);
 
-      // Lead bars to grid pins
       const leadMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.8, roughness: 0.2 });
       [-1, 1].forEach(s => {
         const l = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.08, 0.08), leadMat);
@@ -2056,7 +2032,6 @@
       cyl.castShadow = true;
       group.add(cyl);
 
-      // Glowing amber ring
       const ring = new THREE.Mesh(
         new THREE.TorusGeometry(0.47, 0.05, 12, 24),
         new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xf59e0b, emissiveIntensity: 0.7 })
@@ -2074,7 +2049,6 @@
       base.position.y = 0.12;
       group.add(base);
 
-      // Contacts
       const contactMat = new THREE.MeshStandardMaterial({ color: 0xfbbf24, metalness: 0.85, roughness: 0.2 });
       [-0.55, 0.55].forEach(x => {
         const post = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.3, 12), contactMat);
@@ -2082,7 +2056,6 @@
         group.add(post);
       });
 
-      // Hinged Knife Lever Pivot (animates smoothly in 3D!)
       const pivot = new THREE.Group();
       pivot.position.set(-0.55, 0.38, 0);
 
@@ -2156,12 +2129,10 @@
         updateCamera3D();
       }
 
-      // Smoothly animate 3D switch levers
       for (const sw of switchLevers3D) {
         sw.pivot.rotation.z += (sw.targetAngle - sw.pivot.rotation.z) * Math.min(1, dt * 12);
       }
 
-      // Animate 3D glowing current spheres
       if (state.isRunning) {
         for (const p of currentParticles3D) {
           const flowSign = (p.curr >= 0 ? 1 : -1) * (state.conventionalFlow ? 1 : -1);
@@ -2205,7 +2176,6 @@
         const unitSel = document.getElementById('inspUnit');
         unitSel.innerHTML = '';
         const units = UNIT_SCALES[comp.type];
-        // Pick best display unit
         let bestUnit = units[0];
         if (comp.type === 'R' && comp.value >= 1e6) bestUnit = units[2];
         else if (comp.type === 'R' && comp.value >= 1e3) bestUnit = units[1];
@@ -2234,7 +2204,6 @@
         swGroup.classList.add('hidden');
       }
 
-      // Live measurements
       const sol = (state.isRunning && state.solution && state.solution.ok) ? state.solution : null;
       const res = sol ? sol.compResults.get(comp.id) : null;
       document.getElementById('inspLiveV').textContent = res ? formatValue(res.vDrop, 'V') : '--';
@@ -2258,7 +2227,6 @@
       document.getElementById('totalPowerSupplied').textContent = formatValue(sol.totalPowerSupplied, 'P');
       document.getElementById('totalPowerDissipated').textContent = formatValue(sol.totalPowerDissipated, 'P');
 
-      // Node Voltages
       nodeBody.innerHTML = '';
       const sortedNets = Array.from(sol.nodeVoltages.keys()).sort((a, b) => a - b);
       for (const net of sortedNets) {
@@ -2271,7 +2239,6 @@
         nodeBody.appendChild(tr);
       }
 
-      // Branch Currents & Power
       branchBody.innerHTML = '';
       for (const c of state.components) {
         if (c.type === 'GND') continue;
@@ -2317,7 +2284,6 @@
      * 9. EVENT LISTENERS & CONTROLS
      *************************************************************************/
     function setupControls() {
-      // Populate Presets
       const presetList = document.getElementById('presetList');
       PRESETS.forEach((p, idx) => {
         const btn = document.createElement('button');
@@ -2327,7 +2293,6 @@
         presetList.appendChild(btn);
       });
 
-      // Tool Palette
       document.querySelectorAll('.tool-btn').forEach(btn => {
         btn.onclick = () => {
           document.querySelectorAll('.tool-btn').forEach(b => b.classList.remove('active'));
@@ -2337,7 +2302,6 @@
         };
       });
 
-      // View Mode Switcher
       function setViewMode(mode) {
         state.viewMode = mode;
         document.querySelectorAll('.view-btn').forEach(b => b.classList.remove('active'));
@@ -2350,7 +2314,6 @@
       document.getElementById('btnViewSplit').onclick = () => setViewMode('split');
       document.getElementById('btnView3D').onclick = () => setViewMode('3d');
 
-      // Run / Stop
       function updateRunButton() {
         const btn = document.getElementById('btnRunStop');
         const dot = document.getElementById('liveSwitchDot');
@@ -2373,7 +2336,6 @@
       };
       updateRunButton();
 
-      // Speed & Flow Mode
       document.getElementById('speedSlider').oninput = (e) => state.animSpeed = parseFloat(e.target.value);
       document.getElementById('btnFlowMode').onclick = () => {
         state.conventionalFlow = !state.conventionalFlow;
@@ -2381,7 +2343,6 @@
         rebuild3DScene();
       };
 
-      // Undo / Redo / Clear / Save / Load / Export PNG
       document.getElementById('btnUndo').onclick = undo;
       document.getElementById('btnRedo').onclick = redo;
       document.getElementById('btnClear').onclick = () => {
@@ -2430,7 +2391,6 @@
         showToast('Exported 2D schematic PNG');
       };
 
-      // 2D & 3D Camera Buttons
       document.getElementById('btnZoomIn2D').onclick = () => cam2D.zoom = Math.min(2.5, cam2D.zoom * 1.15);
       document.getElementById('btnZoomOut2D').onclick = () => cam2D.zoom = Math.max(0.4, cam2D.zoom * 0.85);
       document.getElementById('btnReset2D').onclick = center2DView;
@@ -2447,7 +2407,6 @@
       };
       document.getElementById('btnCloseError').onclick = hideError;
 
-      // Right Sidebar Tabs
       document.querySelectorAll('.tab-btn').forEach(btn => {
         btn.onclick = () => {
           document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -2458,7 +2417,6 @@
         };
       });
 
-      // Inspector Inputs
       document.getElementById('inspLabel').oninput = (e) => {
         const c = state.components.find(x => x.id === state.selectedId);
         if (c) { c.label = e.target.value; updateResultsUI(); }
@@ -2487,11 +2445,10 @@
       document.querySelectorAll('.rot-btn').forEach(btn => {
         btn.onclick = () => {
           const c = state.components.find(x => x.id === state.selectedId);
-          if (c) { c.rot = parseInt(btn.dataset.rot, 10); onCircuitChanged(true); }
+          if (c) { c.rot = parseInt(btn.dataset.rot, 10); splitWiresUnderComponent(c); onCircuitChanged(true); }
         };
       });
 
-      // Check My Answer
       document.getElementById('btnCheckAnswer').onclick = () => {
         const fb = document.getElementById('checkFeedback');
         if (!state.solution || !state.solution.ok) {
@@ -2531,14 +2488,13 @@
         }
       };
 
-      // Keyboard Shortcuts
       window.addEventListener('keydown', (e) => {
         if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
         if (e.key.toLowerCase() === 'r' && state.selectedId) {
           const c = state.components.find(x => x.id === state.selectedId);
-          if (c) { c.rot = (c.rot + 1) % 4; onCircuitChanged(true); }
+          if (c) { c.rot = (c.rot + 1) % 4; splitWiresUnderComponent(c); onCircuitChanged(true); }
         }
         if ((e.key === 'Delete' || e.key === 'Backspace') && state.selectedId) {
           state.components = state.components.filter(c => c.id !== state.selectedId);
@@ -2568,7 +2524,6 @@
       setupControls();
       resize2D();
       init3D();
-      // Load Preset 0 (12V + two 1kΩ = 6.00 mA) by default on startup!
       loadPreset(0);
       requestAnimationFrame(animate);
     };
