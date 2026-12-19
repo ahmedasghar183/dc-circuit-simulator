@@ -1,0 +1,8 @@
+Build a single-page web application for a DC Circuit Simulator using plain HTML, CSS, and JavaScript (no heavy frameworks). 
+
+Requirements:
+1. Visual Style & Layout: Use a clean, dark-slate blueprint theme with amber/cyan highlights, a top toolbar, a central snap-to-grid SVG/Canvas schematic workspace, and a collapsible right-hand inspector panel. Name all CSS classes and JS functions cleanly and descriptively so the code is easy to read and explain.
+2. Core Schematic Editor: Allow placing and wiring a DC voltage source, resistors, ground, and a toggleable switch. Include drag-to-place, orthogonal wire snapping, rotate, delete, undo/redo, and JSON save/load.
+3. Nodal Analysis Solver (MNA): Write a well-commented, standalone solver module that builds the conductance matrix G and current vector I, handles voltage sources and closed switches via Modified Nodal Analysis, and solves G * V = I using Gaussian elimination with partial pivoting. Clearly flag three error cases: missing ground, floating node, and shorted voltage source.
+4. Interactive Animation & Extras: Add animated current-flow markers whose speed and direction reflect branch current magnitude, live voltage/current tooltips on the schematic, and a clickable switch that updates the simulation instantly. Also include a Power Dissipation summary table (P = V * I) and a "Check My Answer" practice mode where users enter their hand-calculated current/voltage and get instant feedback.
+5. Start simple: First show me the folder/code architecture and verify the solver logic on a 12 V DC source in series with two 1 kΩ resistors (expecting 6 mA). Explain the solver function step by step before giving the full code.
